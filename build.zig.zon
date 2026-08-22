@@ -1,7 +1,7 @@
 .{
     .name = .meander,
     .version = "0.0.0",
-    .fingerprint = 0x94434375ce16a455,
+    .fingerprint = 0xb9c05e716f89cf73,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .wayland = .{
