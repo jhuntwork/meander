@@ -1,0 +1,21 @@
+#!/bin/sh
+# Example meander session launcher.
+#
+# This script starts River with meander as the window-management client,
+# inside a dbus session — needed for notifications and portals.
+#
+# Originally written for Mere Linux (merelinux.org) with greetd as the
+# display manager. Adapt to your distribution as needed.
+#
+# $1 (optional): path to the system default config, exported as
+# MEANDER_DEFAULT_CONFIG. A user's own ~/.config/meander/config.zon still wins.
+set -eu
+
+export XDG_CURRENT_DESKTOP=river
+export XDG_SESSION_TYPE=wayland
+export MEANDER_DEFAULT_CONFIG="${1:-/etc/meander/config.zon}"
+
+# Binary location; overridable so an uninstalled dev build launches the same way.
+wm=${MEANDER_BIN:-/usr/bin/meander}
+
+exec dbus-run-session river -c "$wm"

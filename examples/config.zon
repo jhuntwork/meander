@@ -1,0 +1,86 @@
+// Example configuration for meander.
+//
+// Copy to $XDG_CONFIG_HOME/meander/config.zon (typically
+// ~/.config/meander/config.zon). meander reads this once at startup; if
+// the file is missing or fails to parse, the defaults baked into
+// src/config.zig take over.
+//
+// The contents below match the defaults. Everything you write here
+// REPLACES the corresponding default field, so to keep the default
+// keybindings and add to them, copy the whole keybindings list and
+// extend it.
+
+.{
+    // Commands run once the WM is ready. argv arrays. Inherits the WM's
+    // environment, so WAYLAND_DISPLAY etc. are set for the children.
+    .spawn_at_startup = .{
+        // .{ "foot" },
+        // .{ "wl-clip-persist", "--clipboard", "both" },
+        // .{ "swww-daemon" },
+    },
+
+    // Keybindings.
+    //
+    // key: an xkbcommon keysym name (case-insensitive). Common ones:
+    //     "Return", "Escape", "Tab", "Space", "BackSpace", "Delete",
+    //     "Left", "Right", "Up", "Down",
+    //     "XF86AudioRaiseVolume", "XF86AudioLowerVolume", "XF86AudioMute".
+    //
+    // modifiers: any combination of .shift, .ctrl, .alt, .super (mod4).
+    //
+    // action: either a payload-less variant (e.g. .close_window) or a
+    // tagged variant carrying data (e.g. .{ .spawn = .{"firefox"} }).
+    //
+    // Available actions:
+    //   .{ .spawn = .{"prog", "arg1", "arg2"} }  -- launch a process
+    //   .close_window
+    //   .exit_session
+    //   .new_place
+    //   .enter_prev_place / .enter_next_place
+    //   .focus_prev_window / .focus_next_window
+    //   .toggle_focus_lens / .toggle_compare_lens / .dismiss_lens
+    //   .reorder_prev / .reorder_next
+    //   .move_to_prev_place / .move_to_next_place
+    .keybindings = .{
+        .{ .key = "Return", .modifiers = .{ .super = true }, .action = .{ .spawn = .{"foot"} } },
+        .{ .key = "q", .modifiers = .{ .super = true }, .action = .close_window },
+        .{ .key = "q", .modifiers = .{ .super = true, .shift = true }, .action = .exit_session },
+
+        .{ .key = "n", .modifiers = .{ .super = true }, .action = .new_place },
+        .{ .key = "Up", .modifiers = .{ .super = true }, .action = .enter_prev_place },
+        .{ .key = "Down", .modifiers = .{ .super = true }, .action = .enter_next_place },
+
+        .{ .key = "Left", .modifiers = .{ .super = true }, .action = .focus_prev_window },
+        .{ .key = "Right", .modifiers = .{ .super = true }, .action = .focus_next_window },
+        .{ .key = "j", .modifiers = .{ .super = true }, .action = .focus_next_window },
+        .{ .key = "k", .modifiers = .{ .super = true }, .action = .focus_prev_window },
+
+        .{ .key = "f", .modifiers = .{ .super = true }, .action = .toggle_focus_lens },
+        .{ .key = "c", .modifiers = .{ .super = true, .shift = true }, .action = .toggle_compare_lens },
+        .{ .key = "Escape", .modifiers = .{ .super = true }, .action = .dismiss_lens },
+
+        .{ .key = "Left", .modifiers = .{ .super = true, .shift = true }, .action = .reorder_prev },
+        .{ .key = "Right", .modifiers = .{ .super = true, .shift = true }, .action = .reorder_next },
+
+        .{ .key = "Up", .modifiers = .{ .super = true, .shift = true }, .action = .move_to_prev_place },
+        .{ .key = "Down", .modifiers = .{ .super = true, .shift = true }, .action = .move_to_next_place },
+
+        // Examples beyond the defaults:
+        // .{ .key = "b", .modifiers = .{ .super = true }, .action = .{ .spawn = .{"firefox"} } },
+        // .{ .key = "XF86AudioRaiseVolume", .action = .{ .spawn = .{"wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"} } },
+        // .{ .key = "XF86AudioLowerVolume", .action = .{ .spawn = .{"wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"} } },
+        // .{ .key = "XF86AudioMute", .action = .{ .spawn = .{"wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"} } },
+        // Brightness keys go through the shell (see shell/shell.qml's
+        // "brightness" IpcHandler) rather than spawning brightnessctl
+        // directly, so the rail's brightness drawer reflects the change
+        // right away instead of waiting for its next poll.
+        // .{ .key = "XF86MonBrightnessUp", .action = .{ .spawn = .{"qs", "-p", "shell/shell.qml", "ipc", "call", "brightness", "up"} } },
+        // .{ .key = "XF86MonBrightnessDown", .action = .{ .spawn = .{"qs", "-p", "shell/shell.qml", "ipc", "call", "brightness", "down"} } },
+    },
+
+    // Input device configuration. Applied to every detected touchpad (any
+    // pointer device that reports tap support).
+    .input = .{
+        .tap_to_click = true,
+    },
+}

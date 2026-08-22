@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Validate the meander IPC server end-to-end.
+
+Locates the socket from $XDG_RUNTIME_DIR + $WAYLAND_DISPLAY, falling
+back to the first meander socket under that directory when invoked
+outside the session. Mutates state by renaming the active place to a
+unique probe name, verifies the change appeared in a subsequent state
+snapshot, then restores the original name.
+
+Exits 0 if every check passes, 1 otherwise.
+
+This system's BusyBox `nc -f` opens a regular file rather than
+connecting to a Unix stream socket, so the probe talks AF_UNIX
+directly instead of shelling out.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import socket
+import sys
+import time
+
+
+class Probe:
+    def __init__(self, sock_path: str) -> None:
+        self.sock_path = sock_path
+        self.fail = 0
+
+    @staticmethod
+    def step(name: str) -> None:
+        print(f"\n== {name} ==")
+
+    def ok(self, msg: str) -> None:
+        print(f"  ok: {msg}")
+
+    def err(self, msg: str) -> None:
+        print(f"  FAIL: {msg}")
+        self.fail += 1
+
+    def request(self, payload: dict, *, timeout: float = 2.0) -> str:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(self.sock_path)
+            s.sendall((json.dumps(payload) + "\n").encode())
+            with s.makefile("rb") as f:
+                line = f.readline()
+        return line.decode().rstrip("\n")
+
+    def subscribe_first(self, *, timeout: float = 2.0) -> str:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(self.sock_path)
+            s.sendall(b'{"op":"subscribe"}\n')
+            with s.makefile("rb") as f:
+                line = f.readline()
+        return line.decode().rstrip("\n")
+
+
+def find_socket() -> str | None:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    display = os.environ.get("WAYLAND_DISPLAY")
+    if display:
+        candidate = f"{runtime}/meander/{display}/ipc.sock"
+        if os.path.exists(candidate):
+            return candidate
+    matches = sorted(glob.glob(f"{runtime}/meander/*/ipc.sock"))
+    return matches[0] if matches else None
+
+
+def find_place(places: list[dict], place_id: int) -> dict | None:
+    return next((pl for pl in places if pl.get("id") == place_id), None)
+
+
+def main() -> int:
+    sock_path = find_socket()
+    probe = Probe(sock_path or "")
+
+    Probe.step("socket")
+    if not sock_path or not os.path.exists(sock_path):
+        probe.err(f"no IPC socket (looked for {sock_path or 'XDG_RUNTIME_DIR/meander/*/ipc.sock'})")
+        return 1
+    probe.ok(sock_path)
+
+    Probe.step("state")
+    try:
+        raw = probe.request({"op": "state"})
+        state = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        probe.err(f"state query failed: {exc}")
+        return 1
+
+    if state.get("event") == "state":
+        probe.ok("event=state")
+    else:
+        probe.err(f"event != state: {state.get('event')!r}")
+
+    revision = state.get("revision")
+    if isinstance(revision, int) and revision > 0:
+        probe.ok(f"revision={revision}")
+    else:
+        probe.err(f"revision not positive: {revision!r}")
+
+    data = state.get("data") or {}
+    place_id = data.get("active_place")
+    if not isinstance(place_id, int):
+        probe.err(f"no active_place: {place_id!r}")
+        return 1
+    probe.ok(f"active_place={place_id}")
+
+    active_place = find_place(data.get("places") or [], place_id)
+    if active_place is None:
+        probe.err(f"active place {place_id} not in places list")
+        return 1
+    original_name = active_place.get("name") or ""
+    probe.ok(f"active place name='{original_name}'")
+
+    windows = data.get("windows") or []
+    titles = [w.get("title") for w in windows]
+    probe.ok(f"{len(windows)} window(s): {titles}")
+
+    Probe.step("dispatch rename_place")
+    probe_name = f"probe-{os.getpid()}"
+    try:
+        raw = probe.request({
+            "op": "dispatch",
+            "action": "rename_place",
+            "place": place_id,
+            "name": probe_name,
+        })
+        resp = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        probe.err(f"rename request failed: {exc}")
+        resp = {}
+    if resp.get("ok") is True:
+        probe.ok("accepted")
+    else:
+        probe.err(f"rename response: {raw!r}")
+
+    # Wayland thread applies the queued action on the next manage cycle.
+    time.sleep(0.3)
+    try:
+        post_raw = probe.request({"op": "state"})
+        post = json.loads(post_raw)
+    except (OSError, ValueError) as exc:
+        probe.err(f"post-rename state failed: {exc}")
+        post = {}
+
+    post_data = post.get("data") or {}
+    post_place = find_place(post_data.get("places") or [], place_id)
+    if post_place and post_place.get("name") == probe_name:
+        probe.ok(f"rename observed: '{post_place['name']}'")
+    else:
+        probe.err(f"rename not in state (got: {post_place})")
+
+    post_revision = post.get("revision")
+    if (
+        isinstance(post_revision, int)
+        and isinstance(revision, int)
+        and post_revision > revision
+    ):
+        probe.ok(f"revision advanced ({revision} -> {post_revision})")
+    else:
+        probe.err(f"revision did not advance ({revision} -> {post_revision})")
+
+    if original_name:
+        try:
+            raw = probe.request({
+                "op": "dispatch",
+                "action": "rename_place",
+                "place": place_id,
+                "name": original_name,
+            })
+            resp = json.loads(raw)
+        except (OSError, ValueError) as exc:
+            probe.err(f"restore request failed: {exc}")
+            resp = {}
+        if resp.get("ok") is True:
+            probe.ok(f"restored original name '{original_name}'")
+        else:
+            probe.err(f"restore response: {raw!r}")
+
+    Probe.step("subscribe")
+    try:
+        snap_raw = probe.subscribe_first()
+        snap = json.loads(snap_raw)
+        if snap.get("event") == "state":
+            probe.ok("initial snapshot received")
+        else:
+            probe.err(f"subscribe gave non-state event: {snap.get('event')!r}")
+    except (OSError, ValueError) as exc:
+        probe.err(f"subscribe failed: {exc}")
+
+    print()
+    if probe.fail == 0:
+        print("all checks passed")
+        return 0
+    print(f"{probe.fail} check(s) failed")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
