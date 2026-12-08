@@ -35,6 +35,11 @@ pub const Command = union(enum) {
     pair_window: core.WindowId,
     focus_lens: core.WindowId,
     dismiss_lens,
+    /// Focus a window of the application with this app_id, as an
+    /// attention request (see resolveActivation). Owned string. Not a
+    /// core.Action: the target is resolved against the model in
+    /// processIpcCommands.
+    activate_app: []u8,
     /// End the WM session, same as the exit_session keybinding. Not a
     /// core.Action (it's WM-process control, not model state), so it's
     /// handled separately in processIpcCommands rather than translated
@@ -45,6 +50,7 @@ pub const Command = union(enum) {
         switch (command) {
             .create_place => |name| allocator.free(name),
             .rename_place => |args| allocator.free(args.name),
+            .activate_app => |app_id| allocator.free(app_id),
             else => {},
         }
     }
@@ -372,8 +378,42 @@ fn commandFromObject(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !Com
         return .{ .focus_lens = getU64(obj, "window") orelse return error.MissingWindow };
     }
     if (std.mem.eql(u8, action, "dismiss_lens")) return .dismiss_lens;
+    if (std.mem.eql(u8, action, "activate_app")) {
+        const app_id = getString(obj, "app_id") orelse return error.MissingAppId;
+        if (app_id.len == 0) return error.MissingAppId;
+        return .{ .activate_app = try allocator.dupe(u8, app_id) };
+    }
     if (std.mem.eql(u8, action, "exit_session")) return .exit_session;
     return error.UnknownAction;
+}
+
+/// Pick the window to focus when an application asks for attention.
+/// Preference: the active place's focused window, then any place's focused
+/// window, then the first window with that app_id.
+pub fn resolveActivation(model: *const core.Model, app_id: []const u8) ?core.WindowId {
+    const active = model.active_place;
+    var any_focused: ?core.WindowId = null;
+    for (model.places.items) |place| {
+        const focused = place.focused orelse continue;
+        if (!windowHasAppId(model, focused, app_id)) continue;
+        if (active != null and place.id == active.?) return focused;
+        if (any_focused == null) any_focused = focused;
+    }
+    if (any_focused) |id| return id;
+    for (model.windows.items) |window| {
+        const id = window.app_id orelse continue;
+        if (std.mem.eql(u8, id, app_id)) return window.id;
+    }
+    return null;
+}
+
+fn windowHasAppId(model: *const core.Model, window_id: core.WindowId, app_id: []const u8) bool {
+    for (model.windows.items) |window| {
+        if (window.id != window_id) continue;
+        const id = window.app_id orelse return false;
+        return std.mem.eql(u8, id, app_id);
+    }
+    return false;
 }
 
 fn directionFromObject(obj: std.json.ObjectMap) !core.Direction {
@@ -611,4 +651,46 @@ test "snapshot writes fractional widths as plain JSON numbers" {
     defer parsed.deinit();
     const window = parsed.value.object.get("data").?.object.get("windows").?.array.items[0];
     try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0), window.object.get("width").?.float, 0.0001);
+}
+
+test "parse activate_app" {
+    const command = try parseCommand(
+        std.testing.allocator,
+        "{\"op\":\"dispatch\",\"action\":\"activate_app\",\"app_id\":\"firefox-default\"}",
+    );
+    defer command.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("firefox-default", command.activate_app);
+    try std.testing.expectError(error.MissingAppId, parseCommand(
+        std.testing.allocator,
+        "{\"op\":\"dispatch\",\"action\":\"activate_app\",\"app_id\":\"\"}",
+    ));
+}
+
+test "resolveActivation prefers the active place, then any focused window" {
+    var model = core.Model.init(std.testing.allocator);
+    defer model.deinit();
+    try model.apply(.{ .create_place = "a" });
+    try model.apply(.{ .create_place = "b" });
+    const a = model.places.items[0].id;
+    const b = model.places.items[1].id;
+    try model.apply(.{ .enter_place = a });
+    try model.apply(.{ .open_window = .{ .id = 1, .title = "t1" } });
+    try model.apply(.{ .open_window = .{ .id = 2, .title = "t2" } });
+    try model.apply(.{ .enter_place = b });
+    try model.apply(.{ .open_window = .{ .id = 3, .title = "t3" } });
+    _ = try model.updateWindowAppId(1, "firefox");
+    _ = try model.updateWindowAppId(2, "term");
+    _ = try model.updateWindowAppId(3, "firefox");
+
+    // Active place b: its focused firefox window wins.
+    try std.testing.expectEqual(@as(?core.WindowId, 3), resolveActivation(&model, "firefox"));
+    // Active place a: window 2 is focused there but is a terminal; window 3
+    // is the focused firefox window of another place.
+    try model.apply(.{ .enter_place = a });
+    try std.testing.expectEqual(@as(?core.WindowId, 3), resolveActivation(&model, "firefox"));
+    // Window 1 is firefox but not focused, and no other firefox exists:
+    // fall back to the first window with that app_id.
+    _ = try model.updateWindowAppId(3, "term");
+    try std.testing.expectEqual(@as(?core.WindowId, 1), resolveActivation(&model, "firefox"));
+    try std.testing.expectEqual(@as(?core.WindowId, null), resolveActivation(&model, "missing"));
 }

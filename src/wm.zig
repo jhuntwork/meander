@@ -498,6 +498,15 @@ fn processIpcCommands(state: *State) void {
             state.adapter.requestExit();
             continue;
         }
+        if (command == .activate_app) {
+            const target = ipc.resolveActivation(&state.model, command.activate_app) orelse {
+                std.log.debug("ipc: activate_app {s}: no matching window", .{command.activate_app});
+                continue;
+            };
+            state.adapter.queue(.{ .focus_window = target }) catch |err|
+                std.log.err("queue activation focus: {}", .{err});
+            continue;
+        }
         const action: core.Action = switch (command) {
             .create_place => |name| .{ .create_place = name },
             .rename_place => |args| .{ .rename_place = .{
@@ -527,7 +536,7 @@ fn processIpcCommands(state: *State) void {
             .pair_window => |window| .{ .pair_window = window },
             .focus_lens => |window| .{ .enter_lens = .{ .focus = window } },
             .dismiss_lens => .dismiss_lens,
-            .exit_session => unreachable, // handled above
+            .activate_app, .exit_session => unreachable, // handled above
         };
         state.adapter.queue(action) catch |err|
             std.log.err("queue IPC action: {}", .{err});

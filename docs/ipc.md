@@ -108,6 +108,7 @@ Supported commands:
 {"op":"dispatch","action":"pair_window","window":2}
 {"op":"dispatch","action":"focus_lens","window":2}
 {"op":"dispatch","action":"dismiss_lens"}
+{"op":"dispatch","action":"activate_app","app_id":"firefox-default"}
 ```
 
 Directions are `previous` or `next`. Widths are clamped to 0.15–1.
@@ -116,6 +117,14 @@ first. `wrap` defaults to `true`. `pair_window` sets the window and its
 neighbour (the next window, or the previous one for the last window) to 0.5
 each. Sent again for the same unchanged pair, it restores their earlier
 widths. The former `compare_lens` command has been removed.
+
+`activate_app` is an attention request for an application, for example after
+`xdg-open` hands a URL to a browser that opens a tab in an existing window.
+River has no activation or urgency event, so a client cannot ask for focus
+itself. Meander picks one window with that `app_id`: the focused window of
+the active place, else the focused window of any place, else the first
+matching window. It then focuses it, switching places if needed. An unknown
+`app_id` is ignored.
 
 ## Manual probing
 
