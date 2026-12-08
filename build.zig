@@ -68,5 +68,13 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = core });
     const run_tests = b.addRunArtifact(tests);
-    b.step("test", "Run model and projection tests").dependOn(&run_tests.step);
+    const config_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/config.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const run_config_tests = b.addRunArtifact(config_tests);
+    const test_step = b.step("test", "Run model, projection and config tests");
+    test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&run_config_tests.step);
 }

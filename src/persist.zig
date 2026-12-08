@@ -20,6 +20,9 @@ pub const SavedPlace = struct {
     focused: ?[]const u8 = null,
     /// Ordered window identifiers (place order is meaningful).
     windows: []const []const u8 = &.{},
+    /// Window widths, parallel to `windows`. Files written before widths
+    /// existed have none; missing entries mean full width.
+    widths: []const f32 = &.{},
 };
 
 pub const Snapshot = struct {
@@ -75,7 +78,7 @@ test "snapshot round-trips through JSON" {
     const snapshot = Snapshot{
         .active = 1,
         .places = &.{
-            .{ .name = "code", .focused = "id-2", .windows = &.{ "id-1", "id-2" } },
+            .{ .name = "code", .focused = "id-2", .windows = &.{ "id-1", "id-2" }, .widths = &.{ 0.5, 1.0 } },
             .{ .name = "mail", .windows = &.{} },
         },
     };
@@ -93,6 +96,18 @@ test "snapshot round-trips through JSON" {
     try std.testing.expectEqualStrings("id-2", parsed.value.places[0].focused.?);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.places[0].windows.len);
     try std.testing.expectEqualStrings("id-1", parsed.value.places[0].windows[0]);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, 1.0 }, parsed.value.places[0].widths);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.places[1].widths.len);
     try std.testing.expectEqual(@as(usize, 0), parsed.value.places[1].windows.len);
     try std.testing.expect(parsed.value.places[1].focused == null);
+}
+
+test "files saved before widths existed still load" {
+    const allocator = std.testing.allocator;
+    var parsed = try decode(allocator,
+        \\{"version":1,"active":0,"places":[{"name":"main","focused":"a","windows":["a","b"]}]}
+    );
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.places[0].windows.len);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.places[0].widths.len);
 }

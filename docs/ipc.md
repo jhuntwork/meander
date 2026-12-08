@@ -24,6 +24,10 @@ The server returns one state event and closes the connection:
   "event": "state",
   "revision": 4,
   "data": {
+    "layout": {
+      "area": {"x": 0, "y": 34, "width": 1920, "height": 1046},
+      "gap": 6
+    },
     "active_place": 1,
     "places": [
       {
@@ -32,6 +36,7 @@ The server returns one state event and closes the connection:
         "name": "main",
         "focused_window": 2,
         "windows": [1, 2],
+        "view_offset": 0,
         "active": true
       }
     ],
@@ -40,7 +45,8 @@ The server returns one state event and closes the connection:
         "id": 1,
         "title": "terminal",
         "app_id": "Alacritty",
-        "place": 1
+        "place": 1,
+        "width": 0.5
       }
     ],
     "active_lens": null
@@ -50,6 +56,16 @@ The server returns one state event and closes the connection:
 
 IDs are stable for the lifetime of the WM process. Array order is meaningful:
 place order is vertical and each place's window order is horizontal.
+
+`layout` and the width fields are enough to draw a place exactly as meander
+projects it. `area` is the usable output area (minus layer-shell exclusive
+zones). A window's `width` is a fraction of that area's width. Walking a
+place's `windows` in order, window *i* starts at `x_i`, the sum of the widths
+before it, in screen widths. On screen it spans
+`left = round((x_i - view_offset) * (area.width + gap))` to
+`round((x_i + width - view_offset) * (area.width + gap)) - gap`, relative to
+`area.x`. `active_lens` (`{"kind": "focus", "window": id}` or `null`)
+overrides this with one window filling the area.
 
 ## Subscribe
 
@@ -87,12 +103,19 @@ Supported commands:
 {"op":"dispatch","action":"focus_window","window":2}
 {"op":"dispatch","action":"move_window","window":2,"place":1}
 {"op":"dispatch","action":"reorder_window","window":2,"direction":"previous"}
+{"op":"dispatch","action":"set_window_width","window":2,"width":0.5}
+{"op":"dispatch","action":"cycle_window_width","window":2,"direction":"next","wrap":true}
+{"op":"dispatch","action":"pair_window","window":2}
 {"op":"dispatch","action":"focus_lens","window":2}
-{"op":"dispatch","action":"compare_lens","left":1,"right":2}
 {"op":"dispatch","action":"dismiss_lens"}
 ```
 
-Directions are `previous` or `next`.
+Directions are `previous` or `next`. Widths are clamped to 0.15–1.
+`set_window_width` doesn't snap, so a shell that wants snapping applies it
+first. `wrap` defaults to `true`. `pair_window` sets the window and its
+neighbour (the next window, or the previous one for the last window) to 0.5
+each. Sent again for the same unchanged pair, it restores their earlier
+widths. The former `compare_lens` command has been removed.
 
 ## Manual probing
 

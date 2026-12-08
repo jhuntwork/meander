@@ -38,7 +38,12 @@
     //   .new_place
     //   .enter_prev_place / .enter_next_place
     //   .focus_prev_window / .focus_next_window
-    //   .toggle_focus_lens / .toggle_compare_lens / .dismiss_lens
+    //   .toggle_focus_lens / .dismiss_lens
+    //   .toggle_pair     -- focused window + neighbour at half width; again to undo
+    //                       (.toggle_compare_lens is the old name and still works)
+    //   .cycle_width     -- step through 1/3, 1/2, 2/3, full, wrapping
+    //   .narrower / .wider -- previous / next of those widths, no wrapping
+    //   .reload_config
     //   .reorder_prev / .reorder_next
     //   .move_to_prev_place / .move_to_next_place
     .keybindings = .{
@@ -56,7 +61,11 @@
         .{ .key = "k", .modifiers = .{ .super = true }, .action = .focus_prev_window },
 
         .{ .key = "f", .modifiers = .{ .super = true }, .action = .toggle_focus_lens },
-        .{ .key = "c", .modifiers = .{ .super = true, .shift = true }, .action = .toggle_compare_lens },
+        .{ .key = "c", .modifiers = .{ .super = true, .shift = true }, .action = .toggle_pair },
+        .{ .key = "r", .modifiers = .{ .super = true }, .action = .cycle_width },
+        .{ .key = "minus", .modifiers = .{ .super = true }, .action = .narrower },
+        .{ .key = "equal", .modifiers = .{ .super = true }, .action = .wider },
+        .{ .key = "r", .modifiers = .{ .super = true, .shift = true }, .action = .reload_config },
         .{ .key = "Escape", .modifiers = .{ .super = true }, .action = .dismiss_lens },
 
         .{ .key = "Left", .modifiers = .{ .super = true, .shift = true }, .action = .reorder_prev },
@@ -82,5 +91,12 @@
     // pointer device that reports tap support).
     .input = .{
         .tap_to_click = true,
+    },
+
+    // Strip layout. Super+left-drag resizing is built in and needs no binding.
+    .layout = .{
+        .gap = 6, // pixels between windows
+        .border_width = 2, // focus border, shown when several windows are on screen; 0 disables
+        .border_color = 0xff4f00ff, // 0xRRGGBBAA
     },
 }

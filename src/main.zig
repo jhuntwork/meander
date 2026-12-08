@@ -11,12 +11,13 @@ pub fn main(init: std.process.Init) !void {
     try model.apply(.{ .open_window = .{ .id = 1, .title = "editor" } });
     try model.apply(.{ .open_window = .{ .id = 2, .title = "protocol" } });
     try model.apply(.{ .open_window = .{ .id = 3, .title = "terminal" } });
-    try printState(&model, allocator, "flow");
+    try printState(&model, allocator, "strip");
 
-    try model.apply(.{ .enter_lens = .{ .compare = .{ .left = 1, .right = 2 } } });
-    try printState(&model, allocator, "compare");
+    try model.apply(.{ .focus_window = 1 });
+    try model.apply(.{ .pair_window = 1 });
+    try printState(&model, allocator, "pair");
 
-    try model.apply(.dismiss_lens);
+    try model.apply(.{ .pair_window = 1 });
     try model.apply(.{ .create_place = "interruption" });
     try model.apply(.{ .enter_place = 2 });
     try model.apply(.{ .open_window = .{ .id = 4, .title = "incident logs" } });

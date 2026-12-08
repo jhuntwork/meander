@@ -18,9 +18,17 @@ You move between places with `Super+Up` and `Super+Down`, or jump directly
 with `Super+1` through `Super+9`. Create a new place with `Super+N`.
 Move a window to another place with `Super+Shift+Up/Down`.
 
+Each place is a horizontal **strip** of windows. A window is a full screen
+wide until you change it: `Super+R` cycles it through ⅓, ½, ⅔ and full
+width, `Super+Shift+C` shows it beside its neighbour at half width each (press
+again to undo), and `Super`+drag with the left mouse button resizes it
+freely, snapping near those widths. The strip scrolls only as far as it needs
+to keep the focused window in view, so with every window at full width it
+behaves like a carousel.
+
 **Lenses** are temporary views that don't rearrange anything. `Super+F`
-zooms in on a single window; `Super+Shift+C` puts two windows side by side
-for comparison. Press `Escape` and you're back to exactly where you were.
+zooms in on a single window. Press `Super+Escape` and you're back to exactly
+where you were.
 
 Places persist across restarts — close your session and reopen it, and your
 places, their names, and their window assignments are still there.
@@ -60,9 +68,13 @@ All bindings use `Super` and are configurable via `config.zon`:
 - `Up` / `Down`: enter the previous or next place
 - `Shift+Up` / `Shift+Down`: move the focused window between places
 - `1`–`9`: enter place by number
+- `R`: cycle the focused window's width (⅓, ½, ⅔, full)
+- `Minus` / `Equal`: narrower / wider
+- `Shift+C`: pair the focused window with its neighbour at ½ each; again to undo
+- Left-drag: resize the window under the pointer
 - `F`: toggle focus lens (fullscreen single window)
-- `Shift+C`: toggle compare lens (two windows side by side)
 - `Escape`: dismiss the active lens
+- `Shift+R`: reload the config
 
 ## Configuration
 
