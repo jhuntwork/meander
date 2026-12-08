@@ -45,17 +45,27 @@ A place currently contains:
 
 The base view is:
 
-- `carousel`: the focused window fills the place. `Super+Left`/`Super+Right`
-  slide focus to an adjacent window; the rest are unplaced (hidden). Window
-  count and position indicators are drawn by the shell, not projected here.
+- `strip`: the place's windows sit side by side, each at its own width (a
+  fraction of the usable output width, 1 by default). The place keeps a
+  view offset, in the same units, and the projection shows the part of the
+  strip it selects. Windows wholly off screen are unplaced (hidden).
+  `Super+Left`/`Super+Right` move focus, and the view scrolls only as far as
+  needed to show the focused window in full. With every window at width 1
+  this is the earlier carousel.
+
+Widths live in the model and change through actions (`set_window_width`,
+`cycle_window_width`, `pair_window`), so keys, pointer drags and IPC share one
+path. Working in screen widths keeps the model independent of output size:
+a window's slot is `width * (area + gap)` pixels and the gap comes off its
+right edge, so the screen is exactly one unit wide.
 
 Reversible lenses layer over the base:
 
-- `compare`: two selected windows side by side.
+- `focus`: the focused window fills the place.
 
-(An earlier `flow` strip and `focus` inset were the first projections. The
-carousel replaces `flow` as the base and makes the single-window `focus` lens
-redundant; whether to remove or repurpose that lens is still open.)
+(The `compare` lens, which showed two chosen windows side by side, was
+replaced by `pair_window`. It sets two neighbours to half width in the strip
+itself, and pairing the unchanged pair again restores their earlier widths.)
 
 The experiment is whether reversible views and durable place identity are
 useful, not whether the geometry is polished.

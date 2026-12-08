@@ -17,10 +17,43 @@ pub const Rect = struct {
 
 pub const Lens = union(enum) {
     focus: WindowId,
-    compare: struct {
-        left: WindowId,
-        right: WindowId,
-    },
+};
+
+/// Window widths are fractions of the place's usable width. A width of 1
+/// fills the screen, so a place where nothing was resized behaves like the
+/// original carousel.
+pub const min_width: f32 = 0.15;
+pub const max_width: f32 = 1.0;
+
+/// Widths that keyboard cycling steps through and pointer resizing snaps to.
+pub const width_presets = [_]f32{ 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0 };
+
+const width_epsilon: f32 = 0.004;
+
+pub fn clampWidth(width: f32) f32 {
+    if (std.math.isNan(width)) return max_width;
+    return std.math.clamp(width, min_width, max_width);
+}
+
+/// Snap `width` to a preset when it lies within `tolerance` of one.
+pub fn snapWidth(width: f32, tolerance: f32) f32 {
+    for (width_presets) |preset| {
+        if (@abs(width - preset) <= tolerance) return preset;
+    }
+    return clampWidth(width);
+}
+
+fn widthsEqual(a: f32, b: f32) bool {
+    return @abs(a - b) < width_epsilon;
+}
+
+/// Saved widths of a pair made by `pair_window`, so toggling it again can
+/// put them back.
+pub const PairRestore = struct {
+    first: WindowId,
+    second: WindowId,
+    first_width: f32,
+    second_width: f32,
 };
 
 pub const Action = union(enum) {
@@ -50,6 +83,23 @@ pub const Action = union(enum) {
         window: WindowId,
         direction: Direction,
     },
+    /// Set a window's width as a fraction of the usable output width. The
+    /// value is clamped to [min_width, max_width]; callers snap if they want.
+    set_window_width: struct {
+        window: WindowId,
+        width: f32,
+    },
+    /// Step a window's width to the next or previous preset. With `wrap`,
+    /// stepping past either end continues from the other end.
+    cycle_window_width: struct {
+        window: WindowId,
+        direction: Direction,
+        wrap: bool = true,
+    },
+    /// Show the window and its neighbour (the next one, or the previous one
+    /// for the last window) at half width each. Applied again to the same
+    /// unchanged pair, it restores their earlier widths.
+    pair_window: WindowId,
     /// Restore a window into a place at an exact index (used when rebuilding
     /// a saved layout after a WM restart). Unlike move_window it inserts at a
     /// position rather than appending, and only sets the place's focus when
@@ -59,6 +109,7 @@ pub const Action = union(enum) {
         place: PlaceId,
         index: usize,
         focused: bool,
+        width: f32 = 1.0,
     },
     focus_window: WindowId,
     enter_lens: Lens,
@@ -70,6 +121,9 @@ pub const Placement = struct {
     rect: Rect,
     visible: bool = true,
     focused: bool = false,
+    /// Draw the focus border. Set on the focused window only when more than
+    /// one window is on screen, so a lone window looks as it always did.
+    bordered: bool = false,
 };
 
 pub const JournalEntry = struct {
@@ -87,6 +141,7 @@ pub const JournalEntry = struct {
         window_closed,
         window_moved,
         window_reordered,
+        window_resized,
         window_focused,
         lens_entered,
         lens_dismissed,
@@ -99,6 +154,11 @@ pub const Place = struct {
     windows: std.ArrayList(WindowId) = .empty,
     focused: ?WindowId = null,
     lens_stack: std.ArrayList(Lens) = .empty,
+    /// Left edge of the visible part of the strip, in screen widths from the
+    /// strip's start. Kept so the strip scrolls only as far as it must to
+    /// show the focused window in full.
+    view: f32 = 0,
+    pair_restore: ?PairRestore = null,
 
     fn deinit(self: *Place, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -112,6 +172,8 @@ pub const Window = struct {
     title: []u8,
     app_id: ?[]u8 = null,
     place: PlaceId,
+    /// Fraction of the usable output width; see `min_width`/`max_width`.
+    width: f32 = 1.0,
     /// Saved position within its place during a layout restore, so windows
     /// re-announced in any order settle back into the saved order. Transient.
     restore_index: ?usize = null,
@@ -133,6 +195,8 @@ pub const Model = struct {
     /// While true, open_window does not steal a place's focus. Set during a
     /// layout restore so restore_window is the sole authority on focus.
     restoring: bool = false,
+    /// Pixels between adjacent windows in the strip. Set from config.
+    gap: i32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) Model {
         return .{ .allocator = allocator };
@@ -147,6 +211,11 @@ pub const Model = struct {
     }
 
     pub fn apply(self: *Model, action: Action) !void {
+        try self.applyAction(action);
+        for (self.places.items) |*place| settleView(place, self);
+    }
+
+    fn applyAction(self: *Model, action: Action) !void {
         switch (action) {
             .create_place => |name| {
                 const id = try self.createPlaceAt(self.places.items.len, name);
@@ -194,12 +263,24 @@ pub const Model = struct {
                 if (self.findWindow(args.id) != null) return error.WindowAlreadyExists;
                 const place_id = self.active_place orelse return error.NoActivePlace;
                 const place = self.findPlace(place_id).?;
+                // A new window takes the focused window's width and opens
+                // just after it. While restoring, windows append at width 1
+                // and restore_window puts them back where they were.
+                var width: f32 = 1.0;
+                var insert_at = place.windows.items.len;
+                if (!self.restoring) {
+                    if (place.focused) |fid| {
+                        if (self.findWindowConst(fid)) |focused| width = focused.width;
+                        if (indexOf(place.windows.items, fid)) |idx| insert_at = idx + 1;
+                    }
+                }
                 try self.windows.append(self.allocator, .{
                     .id = args.id,
                     .title = try self.allocator.dupe(u8, args.title),
                     .place = place_id,
+                    .width = width,
                 });
-                try place.windows.append(self.allocator, args.id);
+                try place.windows.insert(self.allocator, insert_at, args.id);
                 if (!self.restoring) place.focused = args.id;
                 try self.record(.window_opened, place_id, args.id);
             },
@@ -207,9 +288,9 @@ pub const Model = struct {
                 const window_idx = self.findWindowIndex(id) orelse return error.UnknownWindow;
                 const place_id = self.windows.items[window_idx].place;
                 const place = self.findPlace(place_id).?;
-                removeWindowId(place, id);
+                const removed_at = removeWindowId(place, id);
                 removeWindowFromLenses(place, id);
-                if (place.focused == id) place.focused = lastWindow(place);
+                if (place.focused == id) place.focused = neighbourAt(place, removed_at);
                 var removed = self.windows.orderedRemove(window_idx);
                 removed.deinit(self.allocator);
                 try self.record(.window_closed, place_id, id);
@@ -221,13 +302,14 @@ pub const Model = struct {
                 const window = self.findWindow(args.window) orelse return error.UnknownWindow;
                 if (self.findPlace(args.place) == null) return error.UnknownPlace;
                 const source = self.findPlace(window.place).?;
-                removeWindowId(source, args.window);
+                const removed_at = removeWindowId(source, args.window);
                 if (window.place != args.place) {
                     removeWindowFromLenses(source, args.window);
-                    if (source.focused == args.window) source.focused = lastWindow(source);
+                    if (source.focused == args.window) source.focused = neighbourAt(source, removed_at);
                     window.place = args.place;
                 }
                 window.restore_index = args.index;
+                window.width = clampWidth(args.width);
                 // Insert keeping the place's restored windows in ascending
                 // saved-index order, regardless of arrival order. Windows with
                 // no restore_index (e.g. new ones) sort after.
@@ -269,6 +351,21 @@ pub const Model = struct {
                 std.mem.swap(WindowId, &place.windows.items[idx], &place.windows.items[target]);
                 try self.record(.window_reordered, place.id, args.window);
             },
+            .set_window_width => |args| {
+                const window = self.findWindow(args.window) orelse return error.UnknownWindow;
+                const width = clampWidth(args.width);
+                if (widthsEqual(window.width, width)) return;
+                window.width = width;
+                try self.record(.window_resized, window.place, args.window);
+            },
+            .cycle_window_width => |args| {
+                const window = self.findWindow(args.window) orelse return error.UnknownWindow;
+                const width = nextPreset(window.width, args.direction, args.wrap) orelse return;
+                if (widthsEqual(window.width, width)) return;
+                window.width = width;
+                try self.record(.window_resized, window.place, args.window);
+            },
+            .pair_window => |id| try self.pairWindow(id),
             .focus_window => |id| {
                 const window = self.findWindow(id) orelse return error.UnknownWindow;
                 const place = self.findPlace(window.place).?;
@@ -307,59 +404,93 @@ pub const Model = struct {
 
         const place = self.findPlaceConst(self.active_place orelse return placements) orelse return placements;
         if (place.windows.items.len == 0) return placements;
+        const focused = place.focused orelse place.windows.items[0];
 
         if (place.lens_stack.items.len > 0) {
-            const lens = place.lens_stack.items[place.lens_stack.items.len - 1];
-            switch (lens) {
+            switch (place.lens_stack.items[place.lens_stack.items.len - 1]) {
                 .focus => {
-                    if (place.focused) |id| {
-                        try placements.append(allocator, .{
-                            .window = id,
-                            .rect = area,
-                            .focused = true,
-                        });
-                    }
-                },
-                .compare => |pair| {
-                    const gap: i32 = 2;
-                    const width = @divTrunc(area.width - gap, 2);
                     try placements.append(allocator, .{
-                        .window = pair.left,
-                        .rect = .{
-                            .x = area.x,
-                            .y = area.y,
-                            .width = width,
-                            .height = area.height,
-                        },
-                        .focused = place.focused == pair.left,
-                    });
-                    try placements.append(allocator, .{
-                        .window = pair.right,
-                        .rect = .{
-                            .x = area.x + width + gap,
-                            .y = area.y,
-                            .width = area.width - width - gap,
-                            .height = area.height,
-                        },
-                        .focused = place.focused == pair.right,
+                        .window = focused,
+                        .rect = area,
+                        .focused = true,
                     });
                 },
             }
             return placements;
         }
 
-        // Carousel base view: the focused window fills the place; the other
-        // windows are left unplaced, so the adapter hides them. Super+Left/
-        // Right change focus, sliding the carousel to an adjacent window.
-        // Window-count and position indicators are drawn by the shell from
-        // the IPC snapshot, not projected here.
-        const focused = place.focused orelse place.windows.items[0];
-        try placements.append(allocator, .{
-            .window = focused,
-            .rect = area,
-            .focused = true,
-        });
+        // Strip base view: windows sit side by side at their widths and the
+        // place's view decides which part of the strip is on screen. Windows
+        // wholly off screen are left unplaced, so the adapter hides them.
+        // Each window's slot is width * (area + gap) and the gap is taken
+        // from its right edge, so a width-1 window fills the area exactly.
+        const gap = @max(self.gap, 0);
+        const slot: f32 = @floatFromInt(area.width + gap);
+        var visible: usize = 0;
+        var x: f32 = 0;
+        for (place.windows.items) |id| {
+            const width = self.windowWidth(id);
+            if (stripSpan(x, width, place.view, slot, gap, area.width)) |_| visible += 1;
+            x += width;
+        }
+
+        x = 0;
+        for (place.windows.items) |id| {
+            const width = self.windowWidth(id);
+            defer x += width;
+            const span = stripSpan(x, width, place.view, slot, gap, area.width) orelse continue;
+            try placements.append(allocator, .{
+                .window = id,
+                .rect = .{
+                    .x = area.x + span.left,
+                    .y = area.y,
+                    .width = span.right - span.left,
+                    .height = area.height,
+                },
+                .focused = id == focused,
+                .bordered = id == focused and visible > 1,
+            });
+        }
         return placements;
+    }
+
+    fn windowWidth(self: *const Model, id: WindowId) f32 {
+        return if (self.findWindowConst(id)) |w| w.width else 1.0;
+    }
+
+    fn pairWindow(self: *Model, id: WindowId) !void {
+        const window = self.findWindow(id) orelse return error.UnknownWindow;
+        const place = self.findPlace(window.place).?;
+        const items = place.windows.items;
+        const idx = indexOf(items, id).?;
+        if (items.len < 2) return;
+        const partner_idx = if (idx + 1 < items.len) idx + 1 else idx - 1;
+        const partner_id = items[partner_idx];
+        const partner = self.findWindow(partner_id).?;
+
+        if (place.pair_restore) |saved| {
+            const same_pair = (saved.first == id and saved.second == partner_id) or
+                (saved.first == partner_id and saved.second == id);
+            if (same_pair and widthsEqual(window.width, 0.5) and widthsEqual(partner.width, 0.5)) {
+                self.findWindow(saved.first).?.width = saved.first_width;
+                self.findWindow(saved.second).?.width = saved.second_width;
+                place.pair_restore = null;
+                try self.record(.window_resized, place.id, id);
+                return;
+            }
+        }
+
+        place.pair_restore = .{
+            .first = id,
+            .second = partner_id,
+            .first_width = window.width,
+            .second_width = partner.width,
+        };
+        window.width = 0.5;
+        partner.width = 0.5;
+        // Start the view at the pair's left window so both are on screen.
+        place.view = stripOffset(self, place, @min(idx, partner_idx));
+        try self.record(.window_resized, place.id, id);
     }
 
     pub fn findPlace(self: *Model, id: PlaceId) ?*Place {
@@ -449,9 +580,9 @@ pub const Model = struct {
 
         const source_id = window.place;
         const source = self.findPlace(source_id).?;
-        removeWindowId(source, window_id);
+        const removed_at = removeWindowId(source, window_id);
         removeWindowFromLenses(source, window_id);
-        if (source.focused == window_id) source.focused = lastWindow(source);
+        if (source.focused == window_id) source.focused = neighbourAt(source, removed_at);
 
         const target = self.findPlace(target_id).?;
         try target.windows.append(self.allocator, window_id);
@@ -476,20 +607,90 @@ fn validateLens(place: *const Place, lens: Lens) !void {
         .focus => |id| {
             if (indexOf(place.windows.items, id) == null) return error.WindowNotInActivePlace;
         },
-        .compare => |pair| {
-            if (pair.left == pair.right) return error.CompareNeedsTwoWindows;
-            if (indexOf(place.windows.items, pair.left) == null or
-                indexOf(place.windows.items, pair.right) == null)
-            {
-                return error.WindowNotInActivePlace;
+    }
+}
+
+/// Remove `id` from the place's order, returning the index it had.
+fn removeWindowId(place: *Place, id: WindowId) ?usize {
+    const idx = indexOf(place.windows.items, id) orelse return null;
+    _ = place.windows.orderedRemove(idx);
+    return idx;
+}
+
+/// The window that takes focus after the one at `removed_at` left: the one
+/// that slid into its slot, else the one before it.
+fn neighbourAt(place: *const Place, removed_at: ?usize) ?WindowId {
+    const items = place.windows.items;
+    if (items.len == 0) return null;
+    const idx = removed_at orelse return items[items.len - 1];
+    return items[@min(idx, items.len - 1)];
+}
+
+const Span = struct { left: i32, right: i32 };
+
+/// Pixel span of a strip window starting at `x` screen widths, or null when
+/// no part of it is on screen.
+fn stripSpan(x: f32, width: f32, view: f32, slot: f32, gap: i32, area_width: i32) ?Span {
+    const left: i32 = @intFromFloat(@round((x - view) * slot));
+    const right: i32 = @as(i32, @intFromFloat(@round((x + width - view) * slot))) - gap;
+    if (right <= left or right <= 0 or left >= area_width) return null;
+    return .{ .left = left, .right = right };
+}
+
+fn nextPreset(width: f32, direction: Direction, wrap: bool) ?f32 {
+    switch (direction) {
+        .next => {
+            for (width_presets) |preset| {
+                if (preset > width + width_epsilon) return preset;
             }
+            return if (wrap) width_presets[0] else null;
+        },
+        .previous => {
+            var i: usize = width_presets.len;
+            while (i > 0) {
+                i -= 1;
+                if (width_presets[i] < width - width_epsilon) return width_presets[i];
+            }
+            return if (wrap) width_presets[width_presets.len - 1] else null;
         },
     }
 }
 
-fn removeWindowId(place: *Place, id: WindowId) void {
-    const idx = indexOf(place.windows.items, id) orelse return;
-    _ = place.windows.orderedRemove(idx);
+/// Start of window `index` in the strip, in screen widths.
+fn stripOffset(model: *const Model, place: *const Place, index: usize) f32 {
+    var x: f32 = 0;
+    for (place.windows.items[0..index]) |wid| {
+        x += if (model.findWindowConst(wid)) |w| w.width else 1.0;
+    }
+    return x;
+}
+
+fn stripLength(model: *const Model, place: *const Place) f32 {
+    return stripOffset(model, place, place.windows.items.len);
+}
+
+/// Scroll the place's view as little as possible so its focused window is
+/// fully visible, then keep the view inside the strip. Working in screen
+/// widths keeps this independent of the output size: with the gap counted
+/// as part of each window's slot, the screen is exactly one unit wide.
+fn settleView(place: *Place, model: *const Model) void {
+    const items = place.windows.items;
+    if (items.len == 0) {
+        place.view = 0;
+        return;
+    }
+    const focused = place.focused orelse items[0];
+    if (indexOf(items, focused)) |idx| {
+        const x = stripOffset(model, place, idx);
+        const width = if (model.findWindowConst(focused)) |w| w.width else 1.0;
+        if (width >= 1.0 - width_epsilon or x < place.view) {
+            place.view = x;
+        } else if (x + width > place.view + 1.0) {
+            place.view = x + width - 1.0;
+        }
+    }
+    const max_view = @max(stripLength(model, place) - 1.0, 0);
+    place.view = std.math.clamp(place.view, 0, max_view);
 }
 
 fn removeWindowFromLenses(place: *Place, id: WindowId) void {
@@ -505,20 +706,13 @@ fn removeWindowFromLenses(place: *Place, id: WindowId) void {
 fn lensContains(lens: Lens, id: WindowId) bool {
     return switch (lens) {
         .focus => |focused| focused == id,
-        .compare => |pair| pair.left == id or pair.right == id,
     };
 }
 
 fn lensPrimaryWindow(lens: Lens) WindowId {
     return switch (lens) {
         .focus => |id| id,
-        .compare => |pair| pair.left,
     };
-}
-
-fn lastWindow(place: *const Place) ?WindowId {
-    if (place.windows.items.len == 0) return null;
-    return place.windows.items[place.windows.items.len - 1];
 }
 
 fn indexOf(items: []const WindowId, id: WindowId) ?usize {
@@ -571,15 +765,18 @@ test "lenses are reversible views over stable place order" {
     const before = try std.testing.allocator.dupe(WindowId, model.activePlace().?.windows.items);
     defer std.testing.allocator.free(before);
 
-    try model.apply(.{ .enter_lens = .{ .compare = .{ .left = 1, .right = 2 } } });
-    var compare = try model.project(std.testing.allocator, .{
+    try model.apply(.{ .set_window_width = .{ .window = 2, .width = 0.5 } });
+    try model.apply(.{ .set_window_width = .{ .window = 3, .width = 0.5 } });
+    try model.apply(.{ .enter_lens = .{ .focus = 3 } });
+    var zoomed = try model.project(std.testing.allocator, .{
         .x = 0,
         .y = 0,
         .width = 1200,
         .height = 800,
     });
-    defer compare.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 2), compare.items.len);
+    defer zoomed.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), zoomed.items.len);
+    try std.testing.expectEqual(@as(i32, 1200), zoomed.items[0].rect.width);
 
     try model.apply(.dismiss_lens);
     try std.testing.expectEqualSlices(WindowId, before, model.activePlace().?.windows.items);
@@ -759,4 +956,151 @@ test "removing a place moves its windows to a neighbor; the last place stays" {
     // removing the last remaining place is a no-op
     try model.apply(.{ .remove_place = 1 });
     try std.testing.expectEqual(@as(usize, 1), model.places.items.len);
+}
+
+fn testModel(ids: []const WindowId) !Model {
+    var model = Model.init(std.testing.allocator);
+    errdefer model.deinit();
+    try model.apply(.{ .create_place = "main" });
+    for (ids) |id| try model.apply(.{ .open_window = .{ .id = id, .title = "w" } });
+    return model;
+}
+
+const test_area: Rect = .{ .x = 0, .y = 30, .width = 1210, .height = 800 };
+
+test "a lone full-width window fills the area with no border" {
+    var model = try testModel(&.{ 1, 2 });
+    defer model.deinit();
+    model.gap = 10;
+
+    var placements = try model.project(std.testing.allocator, test_area);
+    defer placements.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), placements.items.len);
+    try std.testing.expectEqual(@as(WindowId, 2), placements.items[0].window);
+    try std.testing.expect(std.meta.eql(test_area, placements.items[0].rect));
+    try std.testing.expect(!placements.items[0].bordered);
+}
+
+test "strip places windows side by side at their widths" {
+    var model = try testModel(&.{ 1, 2, 3 });
+    defer model.deinit();
+    model.gap = 10;
+    try model.apply(.{ .focus_window = 1 });
+    try model.apply(.{ .set_window_width = .{ .window = 1, .width = 0.5 } });
+    try model.apply(.{ .set_window_width = .{ .window = 2, .width = 0.5 } });
+
+    var placements = try model.project(std.testing.allocator, test_area);
+    defer placements.deinit(std.testing.allocator);
+    // Slot = 1210 + 10 = 1220 px per screen width; window 3 starts off screen.
+    try std.testing.expectEqual(@as(usize, 2), placements.items.len);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 30, .width = 600, .height = 800 }, placements.items[0].rect);
+    try std.testing.expectEqual(Rect{ .x = 610, .y = 30, .width = 600, .height = 800 }, placements.items[1].rect);
+    try std.testing.expect(placements.items[0].focused and placements.items[0].bordered);
+    try std.testing.expect(!placements.items[1].focused and !placements.items[1].bordered);
+}
+
+test "the view scrolls only as far as the focused window needs" {
+    var model = try testModel(&.{ 1, 2, 3 });
+    defer model.deinit();
+    for ([_]WindowId{ 1, 2, 3 }) |id| {
+        try model.apply(.{ .set_window_width = .{ .window = id, .width = 0.5 } });
+    }
+    try model.apply(.{ .focus_window = 3 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), model.activePlace().?.view, 0.001);
+    try model.apply(.{ .focus_window = 2 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), model.activePlace().?.view, 0.001);
+    try model.apply(.{ .focus_window = 1 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), model.activePlace().?.view, 0.001);
+}
+
+test "new windows open after the focused one at its width" {
+    var model = try testModel(&.{ 1, 2 });
+    defer model.deinit();
+    try model.apply(.{ .focus_window = 1 });
+    try model.apply(.{ .set_window_width = .{ .window = 1, .width = 1.0 / 3.0 } });
+    try model.apply(.{ .open_window = .{ .id = 3, .title = "new" } });
+
+    try std.testing.expectEqualSlices(WindowId, &.{ 1, 3, 2 }, model.activePlace().?.windows.items);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), model.findWindowConst(3).?.width, 0.001);
+    try std.testing.expectEqual(@as(WindowId, 3), model.activePlace().?.focused.?);
+}
+
+test "closing the focused window focuses its neighbour" {
+    var model = try testModel(&.{ 1, 2, 3 });
+    defer model.deinit();
+    try model.apply(.{ .focus_window = 2 });
+    try model.apply(.{ .close_window = 2 });
+    try std.testing.expectEqual(@as(WindowId, 3), model.activePlace().?.focused.?);
+    try model.apply(.{ .close_window = 3 });
+    try std.testing.expectEqual(@as(WindowId, 1), model.activePlace().?.focused.?);
+}
+
+test "width cycling steps through presets" {
+    var model = try testModel(&.{1});
+    defer model.deinit();
+    try model.apply(.{ .cycle_window_width = .{ .window = 1, .direction = .next } });
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), model.findWindowConst(1).?.width, 0.001);
+    try model.apply(.{ .cycle_window_width = .{ .window = 1, .direction = .next } });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), model.findWindowConst(1).?.width, 0.001);
+    try model.apply(.{ .cycle_window_width = .{ .window = 1, .direction = .previous, .wrap = false } });
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), model.findWindowConst(1).?.width, 0.001);
+    const journal_len = model.journal.items.len;
+    try model.apply(.{ .cycle_window_width = .{ .window = 1, .direction = .previous, .wrap = false } });
+    try std.testing.expectEqual(journal_len, model.journal.items.len);
+    try std.testing.expectEqual(JournalEntry.Kind.window_resized, model.journal.items[journal_len - 1].action);
+}
+
+test "widths are clamped and snap to presets on request" {
+    try std.testing.expectEqual(min_width, clampWidth(0.01));
+    try std.testing.expectEqual(max_width, clampWidth(3));
+    try std.testing.expectEqual(@as(f32, 0.5), snapWidth(0.51, 0.02));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), snapWidth(0.45, 0.02), 0.0001);
+}
+
+test "pairing halves a window and its neighbour, and toggles back" {
+    var model = try testModel(&.{ 1, 2, 3 });
+    defer model.deinit();
+    try model.apply(.{ .focus_window = 2 });
+    try model.apply(.{ .set_window_width = .{ .window = 3, .width = 2.0 / 3.0 } });
+
+    try model.apply(.{ .pair_window = 2 });
+    try std.testing.expectEqual(@as(f32, 0.5), model.findWindowConst(2).?.width);
+    try std.testing.expectEqual(@as(f32, 0.5), model.findWindowConst(3).?.width);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), model.activePlace().?.view, 0.001);
+
+    var placements = try model.project(std.testing.allocator, test_area);
+    defer placements.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), placements.items.len);
+
+    try model.apply(.{ .pair_window = 2 });
+    try std.testing.expectEqual(@as(f32, 1.0), model.findWindowConst(2).?.width);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 3.0), model.findWindowConst(3).?.width, 0.001);
+}
+
+test "pairing the last window pairs it with the one before" {
+    var model = try testModel(&.{ 1, 2 });
+    defer model.deinit();
+    try model.apply(.{ .pair_window = 2 });
+    try std.testing.expectEqual(@as(f32, 0.5), model.findWindowConst(1).?.width);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), model.activePlace().?.view, 0.001);
+}
+
+test "a changed pair is paired again rather than restored" {
+    var model = try testModel(&.{ 1, 2 });
+    defer model.deinit();
+    try model.apply(.{ .focus_window = 1 });
+    try model.apply(.{ .pair_window = 1 });
+    try model.apply(.{ .set_window_width = .{ .window = 1, .width = 2.0 / 3.0 } });
+    try model.apply(.{ .pair_window = 1 });
+    try std.testing.expectEqual(@as(f32, 0.5), model.findWindowConst(1).?.width);
+    try std.testing.expectEqual(@as(f32, 0.5), model.findWindowConst(2).?.width);
+}
+
+test "restore_window brings back a saved width" {
+    var model = try testModel(&.{});
+    defer model.deinit();
+    model.restoring = true;
+    try model.apply(.{ .open_window = .{ .id = 5, .title = "w" } });
+    try model.apply(.{ .restore_window = .{ .window = 5, .place = 1, .index = 0, .focused = true, .width = 0.5 } });
+    try std.testing.expectEqual(@as(f32, 0.5), model.findWindowConst(5).?.width);
 }

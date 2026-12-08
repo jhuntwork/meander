@@ -31,7 +31,16 @@ pub const Action = union(enum) {
     enter_next_place,
     enter_place_number: u32,
     toggle_focus_lens,
+    /// Show the focused window and its neighbour at half width each; again
+    /// on the same unchanged pair restores their earlier widths.
+    toggle_pair,
+    /// Former name of toggle_pair, kept so existing configs still parse.
     toggle_compare_lens,
+    /// Step the focused window through the width presets, wrapping around.
+    cycle_width,
+    /// Next smaller / larger width preset, stopping at either end.
+    narrower,
+    wider,
     dismiss_lens,
     focus_prev_window,
     focus_next_window,
@@ -59,6 +68,16 @@ pub const InputConfig = struct {
     tap_to_click: bool = true,
 };
 
+pub const LayoutConfig = struct {
+    /// Pixels between adjacent windows in a place's strip.
+    gap: i32 = 6,
+    /// Width of the focus border, drawn only when several windows are on
+    /// screen. 0 disables it.
+    border_width: i32 = 2,
+    /// Focus border colour as 0xRRGGBBAA.
+    border_color: u32 = 0xff4f00ff,
+};
+
 pub const Config = struct {
     /// Commands to spawn once the WM is ready. Each entry is an argv
     /// array; argv[0] is the executable. Inherits the WM's environment,
@@ -72,6 +91,9 @@ pub const Config = struct {
 
     /// Input device configuration (currently: touchpad tap-to-click).
     input: InputConfig = .{},
+
+    /// Strip layout: gaps and the focus border.
+    layout: LayoutConfig = .{},
 };
 
 const default_keybindings = [_]Keybinding{
@@ -87,7 +109,10 @@ const default_keybindings = [_]Keybinding{
     .{ .key = "j", .modifiers = .{ .super = true }, .action = .focus_next_window },
     .{ .key = "k", .modifiers = .{ .super = true }, .action = .focus_prev_window },
     .{ .key = "f", .modifiers = .{ .super = true }, .action = .toggle_focus_lens },
-    .{ .key = "c", .modifiers = .{ .super = true, .shift = true }, .action = .toggle_compare_lens },
+    .{ .key = "c", .modifiers = .{ .super = true, .shift = true }, .action = .toggle_pair },
+    .{ .key = "r", .modifiers = .{ .super = true }, .action = .cycle_width },
+    .{ .key = "minus", .modifiers = .{ .super = true }, .action = .narrower },
+    .{ .key = "equal", .modifiers = .{ .super = true }, .action = .wider },
     .{ .key = "r", .modifiers = .{ .super = true, .shift = true }, .action = .reload_config },
     .{ .key = "Escape", .modifiers = .{ .super = true }, .action = .dismiss_lens },
     .{ .key = "Left", .modifiers = .{ .super = true, .shift = true }, .action = .reorder_prev },
@@ -198,4 +223,17 @@ pub fn load(
         .config => |cfg| cfg,
         .no_file, .parse_failed => .{},
     };
+}
+
+test "configs naming the old compare action still parse" {
+    const source =
+        \\.{ .keybindings = .{
+        \\    .{ .key = "c", .modifiers = .{ .super = true, .shift = true }, .action = .toggle_compare_lens },
+        \\}, .layout = .{ .gap = 0 } }
+    ;
+    const parsed = try std.zon.parse.fromSliceAlloc(Config, std.testing.allocator, source, null, .{});
+    defer std.zon.parse.free(std.testing.allocator, parsed);
+    try std.testing.expect(parsed.keybindings[0].action == .toggle_compare_lens);
+    try std.testing.expectEqual(@as(i32, 0), parsed.layout.gap);
+    try std.testing.expectEqual(@as(i32, 2), parsed.layout.border_width);
 }

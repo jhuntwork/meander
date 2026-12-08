@@ -52,6 +52,24 @@ const LiveWindow = struct {
     }
 };
 
+/// Linux input event code for the left mouse button (BTN_LEFT).
+const btn_left: u32 = 0x110;
+
+/// How close, in screen widths, a dragged width must come to a preset
+/// (⅓, ½, ⅔, 1) to snap to it.
+const drag_snap: f32 = 0.02;
+
+/// An interactive width change driven by the pointer: Super+drag on a
+/// window, or a client asking to be resized from its left or right edge.
+const Drag = struct {
+    window: core.WindowId,
+    handle: bridge.WindowHandle,
+    start_width: f32,
+    /// 1 when the drag moves the right edge, -1 for the left edge.
+    direction: f32,
+    phase: enum { starting, active, ending } = .starting,
+};
+
 const StoredBinding = struct {
     object: *river.XkbBindingV1,
     action: config_mod.Action,
@@ -63,6 +81,7 @@ const RestoreTarget = struct {
     place: core.PlaceId,
     index: usize,
     focused: bool,
+    width: f32 = 1.0,
 };
 
 const EventSource = enum {
@@ -129,6 +148,15 @@ const State = struct {
     environ_map: ?*std.process.Environ.Map = null,
     state_path: ?[]u8 = null,
     restore_plan: std.StringHashMapUnmanaged(RestoreTarget) = .empty,
+    /// Super+left-button binding that starts a width drag.
+    resize_binding: ?*river.PointerBindingV1 = null,
+    /// Window under the pointer, from the seat's pointer_enter/leave.
+    pointer_window: ?*river.WindowV1 = null,
+    drag: ?Drag = null,
+    /// Saved state is written when a manage cycle changes the journal, but
+    /// held back while a drag is in progress so a resize doesn't write the
+    /// file on every pointer motion.
+    save_pending: bool = false,
 
     fn init(allocator: std.mem.Allocator, registry: *wayland.client.wl.Registry) !State {
         // Places are populated after construction by initPlaces(), which either
@@ -148,6 +176,7 @@ const State = struct {
     fn deinit(self: *State) void {
         for (self.stored_bindings.items) |b| b.object.destroy();
         self.stored_bindings.deinit(self.allocator);
+        if (self.resize_binding) |binding| binding.destroy();
         self.tap_capable_devices.deinit(self.allocator);
         for (self.windows.items) |*live| live.deinit(self.allocator);
         self.windows.deinit(self.allocator);
@@ -169,15 +198,19 @@ const State = struct {
         var places: std.ArrayList(mere.persist.SavedPlace) = .empty;
         for (self.model.places.items) |place| {
             var idents: std.ArrayList([]const u8) = .empty;
+            var widths: std.ArrayList(f32) = .empty;
             for (place.windows.items) |wid| {
                 const ident = self.identifierForWindowId(wid) orelse continue;
+                const window = self.model.findWindowConst(wid) orelse continue;
                 idents.append(a, ident) catch return;
+                widths.append(a, window.width) catch return;
             }
             const focused = if (place.focused) |fid| self.identifierForWindowId(fid) else null;
             places.append(a, .{
                 .name = place.name,
                 .focused = focused,
                 .windows = idents.items,
+                .widths = widths.items,
             }) catch return;
         }
         const active = if (self.model.active_place) |ap| self.placeIndex(ap) else null;
@@ -219,6 +252,7 @@ const State = struct {
     }
 
     fn removeWindow(self: *State, window: *river.WindowV1) void {
+        if (self.pointer_window == window) self.pointer_window = null;
         for (self.windows.items, 0..) |live, idx| {
             if (live.window != window) continue;
             self.adapter.closeWindow(live.handle) catch |err|
@@ -237,7 +271,7 @@ const State = struct {
     fn publishIpcState(self: *State) void {
         const server = self.ipc_server orelse return;
         self.ipc_revision += 1;
-        server.publish(&self.model, self.ipc_revision) catch |err|
+        server.publish(&self.model, self.adapter.output, self.ipc_revision) catch |err|
             std.log.err("publish IPC state: {}", .{err});
     }
 };
@@ -254,6 +288,7 @@ pub fn main(init: std.process.Init) !void {
     var state = try State.init(init.gpa, registry);
     state.finishInit();
     state.config = config_mod.load(init.gpa, init.io, init.environ_map.*);
+    applyLayoutConfig(&state);
     defer state.deinit();
 
     state.io = init.io;
@@ -408,7 +443,13 @@ fn restoreState(state: *State) bool {
         for (sp.windows, 0..) |ident, widx| {
             const key = state.allocator.dupe(u8, ident) catch continue;
             const focused = if (sp.focused) |f| std.mem.eql(u8, f, ident) else false;
-            state.restore_plan.put(state.allocator, key, .{ .place = id, .index = widx, .focused = focused }) catch
+            const width: f32 = if (widx < sp.widths.len) sp.widths[widx] else 1.0;
+            state.restore_plan.put(state.allocator, key, .{
+                .place = id,
+                .index = widx,
+                .focused = focused,
+                .width = width,
+            }) catch
                 state.allocator.free(key);
         }
     }
@@ -438,6 +479,7 @@ fn restoreWindowPlacement(state: *State, live: *LiveWindow) void {
         .place = target.place,
         .index = target.index,
         .focused = target.focused,
+        .width = target.width,
     } }) catch return;
     if (state.river_wm) |wm| wm.manageDirty();
 }
@@ -473,11 +515,17 @@ fn processIpcCommands(state: *State) void {
                 .window = args.window,
                 .direction = args.direction,
             } },
+            .set_window_width => |args| .{ .set_window_width = .{
+                .window = args.window,
+                .width = args.width,
+            } },
+            .cycle_window_width => |args| .{ .cycle_window_width = .{
+                .window = args.window,
+                .direction = args.direction,
+                .wrap = args.wrap,
+            } },
+            .pair_window => |window| .{ .pair_window = window },
             .focus_lens => |window| .{ .enter_lens = .{ .focus = window } },
-            .compare_lens => |args| .{ .enter_lens = .{ .compare = .{
-                .left = args.left,
-                .right = args.right,
-            } } },
             .dismiss_lens => .dismiss_lens,
             .exit_session => unreachable, // handled above
         };
@@ -525,6 +573,100 @@ fn setupBindings(state: *State) void {
         };
     }
     std.log.debug("keybindings created ({d})", .{state.stored_bindings.items.len});
+
+    // Super+left-drag resizes the window under the pointer. Created once; a
+    // config reload leaves it alone.
+    if (state.resize_binding == null) {
+        if (seat.getPointerBinding(btn_left, .{ .mod4 = true })) |binding| {
+            binding.setListener(*State, pointerBindingListener, state);
+            state.resize_binding = binding;
+        } else |err| std.log.err("create resize pointer binding: {}", .{err});
+    }
+}
+
+fn pointerBindingListener(_: *river.PointerBindingV1, event: river.PointerBindingV1.Event, state: *State) void {
+    state.noteEvent(.binding, @tagName(event));
+    switch (event) {
+        .pressed => beginDrag(state, state.pointer_window, 1),
+        else => {},
+    }
+}
+
+/// Start resizing `window` from its right (direction 1) or left (-1) edge.
+/// The pointer operation itself starts in the next manage sequence (see
+/// driveDrag), as River requires.
+fn beginDrag(state: *State, window: ?*river.WindowV1, direction: f32) void {
+    if (state.drag != null) return;
+    const river_window = window orelse return;
+    const live = state.liveByWindow(river_window) orelse return;
+    const id = windowIdForHandle(state, live.handle) orelse return;
+    const model_window = state.model.findWindowConst(id) orelse return;
+    // Only windows in the strip on screen, and not while a lens or a
+    // fullscreen client owns the geometry.
+    if (state.model.active_place != model_window.place) return;
+    if (state.model.activeLens() != null) return;
+    if (state.adapter.fullscreen_id != null) return;
+    state.model.restoring = false;
+    state.drag = .{
+        .window = id,
+        .handle = live.handle,
+        .start_width = model_window.width,
+        .direction = direction,
+    };
+    state.adapter.queue(.{ .focus_window = id }) catch {};
+    if (state.river_wm) |wm| wm.manageDirty();
+}
+
+fn updateDrag(state: *State, dx: i32) void {
+    const drag = state.drag orelse return;
+    if (drag.phase == .ending) return;
+    const slot: f32 = @floatFromInt(@max(state.adapter.output.width + @max(state.model.gap, 0), 1));
+    const raw = drag.start_width + drag.direction * @as(f32, @floatFromInt(dx)) / slot;
+    const width = core.snapWidth(raw, drag_snap);
+    const current = (state.model.findWindowConst(drag.window) orelse return).width;
+    if (@abs(current - width) < 0.0005) return;
+    state.adapter.queue(.{ .set_window_width = .{ .window = drag.window, .width = width } }) catch {};
+}
+
+/// Advance the drag inside a manage sequence: start the pointer operation,
+/// or end it once the buttons are released (or the window has gone).
+fn driveDrag(state: *State) void {
+    if (state.drag == null) return;
+    const seat = state.seat orelse {
+        state.drag = null;
+        return;
+    };
+    const live = state.liveByHandle(state.drag.?.handle);
+    switch (state.drag.?.phase) {
+        .starting => {
+            seat.opStartPointer();
+            if (live) |l| l.window.informResizeStart();
+            state.drag.?.phase = .active;
+        },
+        .active => if (live == null) {
+            seat.opEnd();
+            state.drag = null;
+        },
+        .ending => {
+            seat.opEnd();
+            if (live) |l| l.window.informResizeEnd();
+            state.drag = null;
+        },
+    }
+}
+
+/// Copy layout settings from the config into the model and re-project.
+fn applyLayoutConfig(state: *State) void {
+    state.model.gap = @max(state.config.layout.gap, 0);
+    state.adapter.markDirty();
+}
+
+/// Scale an 8-bit channel of 0xRRGGBBAA to the protocol's 32-bit range,
+/// premultiplied by alpha.
+fn borderChannel(rgba: u32, shift: u5) u32 {
+    const value: u32 = (rgba >> shift) & 0xff;
+    const alpha: u32 = rgba & 0xff;
+    return (value * alpha / 255) * 0x01010101;
 }
 
 /// Re-read the config file and apply it in place. Keybindings are rebuilt;
@@ -547,6 +689,7 @@ fn reloadConfig(state: *State) void {
     }
     rebuildBindings(state);
     reapplyTapToClick(state);
+    applyLayoutConfig(state);
     std.log.info("config reloaded", .{});
 }
 
@@ -653,27 +796,21 @@ fn handleBinding(state: *State, action: config_mod.Action) void {
             std.log.debug("binding: focus lens", .{});
             state.adapter.queue(.{ .enter_lens = .{ .focus = focused } }) catch return;
         },
-        .toggle_compare_lens => {
-            const current = state.model.activeLens();
-            if (current != null and current.? == .compare) {
-                std.log.debug("binding: dismiss compare lens", .{});
-                state.adapter.queue(.dismiss_lens) catch return;
-                return;
-            }
-            if (current != null) {
-                state.adapter.queue(.dismiss_lens) catch return;
-            }
+        .toggle_pair, .toggle_compare_lens => {
             const place = state.model.activePlace() orelse return;
-            if (place.windows.items.len < 2) return;
             const focused = place.focused orelse return;
-            // Compare focused with the next window in order
-            const idx = for (place.windows.items, 0..) |id, i| {
-                if (id == focused) break i;
-            } else return;
-            const other_idx = if (idx + 1 < place.windows.items.len) idx + 1 else 0;
-            const other = place.windows.items[other_idx];
-            std.log.debug("binding: compare lens", .{});
-            state.adapter.queue(.{ .enter_lens = .{ .compare = .{ .left = focused, .right = other } } }) catch return;
+            std.log.debug("binding: toggle pair", .{});
+            state.adapter.queue(.{ .pair_window = focused }) catch return;
+        },
+        .cycle_width, .narrower, .wider => {
+            const place = state.model.activePlace() orelse return;
+            const focused = place.focused orelse return;
+            std.log.debug("binding: {s}", .{@tagName(action)});
+            state.adapter.queue(.{ .cycle_window_width = .{
+                .window = focused,
+                .direction = if (action == .narrower) .previous else .next,
+                .wrap = action == .cycle_width,
+            } }) catch return;
         },
         .dismiss_lens => {
             if (state.model.activeLens() == null) return;
@@ -681,7 +818,6 @@ fn handleBinding(state: *State, action: config_mod.Action) void {
             state.adapter.queue(.dismiss_lens) catch return;
         },
         .focus_next_window => {
-            if (shiftComparePair(state, .next)) return;
             const place = state.model.activePlace() orelse return;
             if (place.windows.items.len < 2) return;
             const focused = place.focused orelse return;
@@ -692,7 +828,6 @@ fn handleBinding(state: *State, action: config_mod.Action) void {
             state.adapter.queue(.{ .focus_window = next }) catch return;
         },
         .focus_prev_window => {
-            if (shiftComparePair(state, .previous)) return;
             const place = state.model.activePlace() orelse return;
             if (place.windows.items.len < 2) return;
             const focused = place.focused orelse return;
@@ -703,7 +838,6 @@ fn handleBinding(state: *State, action: config_mod.Action) void {
             state.adapter.queue(.{ .focus_window = prev }) catch return;
         },
         .reorder_next => {
-            if (swapComparePair(state)) return;
             const place = state.model.activePlace() orelse return;
             const focused = place.focused orelse return;
             std.log.debug("binding: reorder window right", .{});
@@ -713,7 +847,6 @@ fn handleBinding(state: *State, action: config_mod.Action) void {
             } }) catch return;
         },
         .reorder_prev => {
-            if (swapComparePair(state)) return;
             const place = state.model.activePlace() orelse return;
             const focused = place.focused orelse return;
             std.log.debug("binding: reorder window left", .{});
@@ -735,54 +868,6 @@ fn handleBinding(state: *State, action: config_mod.Action) void {
             queueAdjacentMove(state, focused, .previous);
         },
     }
-}
-
-/// While the compare lens is active, carousel navigation (focus_next_window /
-/// focus_prev_window) slides the compared pair as a unit through the place's
-/// window order, rather than moving `place.focused` to a window outside the
-/// pair — the projection only ever renders lens.left/lens.right, so the plain
-/// full-list cycle left the screen unchanged while focus silently landed on
-/// a window that wasn't shown. Returns true if it handled the navigation
-/// (caller should skip the normal cycle), false if no compare lens is active.
-fn shiftComparePair(state: *State, direction: core.Direction) bool {
-    const lens = state.model.activeLens() orelse return false;
-    const pair = switch (lens) {
-        .compare => |pair| pair,
-        else => return false,
-    };
-    const place = state.model.activePlace() orelse return false;
-    const len = place.windows.items.len;
-    if (len < 2) return false;
-    const left_idx = for (place.windows.items, 0..) |id, i| {
-        if (id == pair.left) break i;
-    } else return false;
-    const new_left_idx = switch (direction) {
-        .next => (left_idx + 1) % len,
-        .previous => (left_idx + len - 1) % len,
-    };
-    const new_right_idx = (new_left_idx + 1) % len;
-    const new_left = place.windows.items[new_left_idx];
-    const new_right = place.windows.items[new_right_idx];
-    state.adapter.queue(.dismiss_lens) catch return true;
-    state.adapter.queue(.{ .enter_lens = .{ .compare = .{ .left = new_left, .right = new_right } } }) catch return true;
-    state.adapter.queue(.{ .focus_window = new_left }) catch return true;
-    return true;
-}
-
-/// While the compare lens is active, reorder_next/reorder_prev swap which
-/// side each compared window is on — with only the pinned pair visible,
-/// swapping sides is the only reorder that can show up on screen at all.
-/// Both directions collapse to the same operation: there's only one
-/// non-trivial permutation of two items. Returns true if handled.
-fn swapComparePair(state: *State) bool {
-    const lens = state.model.activeLens() orelse return false;
-    const pair = switch (lens) {
-        .compare => |pair| pair,
-        else => return false,
-    };
-    state.adapter.queue(.dismiss_lens) catch return true;
-    state.adapter.queue(.{ .enter_lens = .{ .compare = .{ .left = pair.right, .right = pair.left } } }) catch return true;
-    return true;
 }
 
 fn queueAdjacentMove(state: *State, window: core.WindowId, direction: core.Direction) void {
@@ -949,6 +1034,7 @@ fn windowManagerListener(
             const journal_before = state.model.journal.items.len;
             if (!state.bindings_enabled) {
                 for (state.stored_bindings.items) |b| b.object.enable();
+                if (state.resize_binding) |binding| binding.enable();
                 state.bindings_enabled = true;
                 std.log.debug("keybindings enabled", .{});
             }
@@ -973,6 +1059,7 @@ fn windowManagerListener(
                 std.log.err("manage: {}", .{err});
                 break :failed 0;
             };
+            driveDrag(state);
             const metadata_changed = syncWindowMetadata(state);
             const journal_changed = state.model.journal.items.len != journal_before;
             // Only log cycles that actually did something. River volunteers a
@@ -993,7 +1080,11 @@ fn windowManagerListener(
             }
             state.noteEvent(.none, "none");
             if (journal_changed or metadata_changed) state.publishIpcState();
-            if (journal_changed) state.saveState();
+            if (journal_changed) state.save_pending = true;
+            if (state.save_pending and state.drag == null) {
+                state.saveState();
+                state.save_pending = false;
+            }
             river_wm.manageFinish();
         },
         .render_start => {
@@ -1087,6 +1178,15 @@ fn windowListener(window: *river.WindowV1, event: river.WindowV1.Event, state: *
             // The request comes from the fullscreen window; return to normal.
             state.adapter.clearFullscreen();
         },
+        .pointer_resize_requested => |data| {
+            // A client-side decoration edge was dragged. Only the left and
+            // right edges mean anything in the strip.
+            if (data.edges.right) {
+                beginDrag(state, window, 1);
+            } else if (data.edges.left) {
+                beginDrag(state, window, -1);
+            }
+        },
         else => {},
     }
 }
@@ -1137,6 +1237,7 @@ fn layerShellOutputListener(
             state.output.width = data.width;
             state.output.height = data.height;
             state.adapter.setOutput(state.output);
+            state.publishIpcState();
         },
     }
 }
@@ -1258,6 +1359,13 @@ fn seatListener(_: *river.SeatV1, event: river.SeatV1.Event, state: *State) void
             ) orelse return;
             state.adapter.queue(.{ .focus_window = canonical.id }) catch return;
         },
+        .pointer_enter => |data| state.pointer_window = data.window,
+        .pointer_leave => state.pointer_window = null,
+        .op_delta => |data| updateDrag(state, data.dx),
+        .op_release => {
+            if (state.drag) |*drag| drag.phase = .ending;
+            if (state.river_wm) |wm| wm.manageDirty();
+        },
         else => {},
     }
 }
@@ -1343,6 +1451,22 @@ fn applyRender(state: *State) !void {
             .raise => |handle| {
                 const live = state.liveByHandle(handle) orelse continue;
                 live.node.placeTop();
+            },
+            .border => |data| {
+                const live = state.liveByHandle(data.handle) orelse continue;
+                const layout = state.config.layout;
+                if (data.enabled and layout.border_width > 0) {
+                    live.window.setBorders(
+                        .{ .top = true, .bottom = true, .left = true, .right = true },
+                        layout.border_width,
+                        borderChannel(layout.border_color, 24),
+                        borderChannel(layout.border_color, 16),
+                        borderChannel(layout.border_color, 8),
+                        (layout.border_color & 0xff) * 0x01010101,
+                    );
+                } else {
+                    live.window.setBorders(.{}, 0, 0, 0, 0, 0);
+                }
             },
         }
     }

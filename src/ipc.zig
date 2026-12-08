@@ -23,11 +23,17 @@ pub const Command = union(enum) {
         window: core.WindowId,
         direction: core.Direction,
     },
-    focus_lens: core.WindowId,
-    compare_lens: struct {
-        left: core.WindowId,
-        right: core.WindowId,
+    set_window_width: struct {
+        window: core.WindowId,
+        width: f32,
     },
+    cycle_window_width: struct {
+        window: core.WindowId,
+        direction: core.Direction,
+        wrap: bool,
+    },
+    pair_window: core.WindowId,
+    focus_lens: core.WindowId,
     dismiss_lens,
     /// End the WM session, same as the exit_session keybinding. Not a
     /// core.Action (it's WM-process control, not model state), so it's
@@ -114,8 +120,10 @@ pub const Server = struct {
         return commands;
     }
 
-    pub fn publish(self: *Server, model: *const core.Model, revision: u64) !void {
-        const bytes = try encodeSnapshot(self.allocator, model, revision);
+    /// `area` is the usable output area (output minus layer-shell exclusive
+    /// zones) that the strip is laid out in.
+    pub fn publish(self: *Server, model: *const core.Model, area: core.Rect, revision: u64) !void {
+        const bytes = try encodeSnapshot(self.allocator, model, area, revision);
         errdefer self.allocator.free(bytes);
         {
             lock(&self.snapshot_mutex);
@@ -342,14 +350,26 @@ fn commandFromObject(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !Com
             .direction = try directionFromObject(obj),
         } };
     }
+    if (std.mem.eql(u8, action, "set_window_width")) {
+        const width = getFloat(obj, "width") orelse return error.MissingWidth;
+        if (!std.math.isFinite(width)) return error.InvalidWidth;
+        return .{ .set_window_width = .{
+            .window = getU64(obj, "window") orelse return error.MissingWindow,
+            .width = @floatCast(width),
+        } };
+    }
+    if (std.mem.eql(u8, action, "cycle_window_width")) {
+        return .{ .cycle_window_width = .{
+            .window = getU64(obj, "window") orelse return error.MissingWindow,
+            .direction = try directionFromObject(obj),
+            .wrap = getBool(obj, "wrap") orelse true,
+        } };
+    }
+    if (std.mem.eql(u8, action, "pair_window")) {
+        return .{ .pair_window = getU64(obj, "window") orelse return error.MissingWindow };
+    }
     if (std.mem.eql(u8, action, "focus_lens")) {
         return .{ .focus_lens = getU64(obj, "window") orelse return error.MissingWindow };
-    }
-    if (std.mem.eql(u8, action, "compare_lens")) {
-        return .{ .compare_lens = .{
-            .left = getU64(obj, "left") orelse return error.MissingWindow,
-            .right = getU64(obj, "right") orelse return error.MissingWindow,
-        } };
     }
     if (std.mem.eql(u8, action, "dismiss_lens")) return .dismiss_lens;
     if (std.mem.eql(u8, action, "exit_session")) return .exit_session;
@@ -371,6 +391,23 @@ fn getString(obj: std.json.ObjectMap, field: []const u8) ?[]const u8 {
     };
 }
 
+fn getFloat(obj: std.json.ObjectMap, field: []const u8) ?f64 {
+    const v = obj.get(field) orelse return null;
+    return switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+fn getBool(obj: std.json.ObjectMap, field: []const u8) ?bool {
+    const v = obj.get(field) orelse return null;
+    return switch (v) {
+        .bool => |b| b,
+        else => null,
+    };
+}
+
 fn getU64(obj: std.json.ObjectMap, field: []const u8) ?u64 {
     const v = obj.get(field) orelse return null;
     return switch (v) {
@@ -382,6 +419,7 @@ fn getU64(obj: std.json.ObjectMap, field: []const u8) ?u64 {
 fn encodeSnapshot(
     allocator: std.mem.Allocator,
     model: *const core.Model,
+    area: core.Rect,
     revision: u64,
 ) ![]u8 {
     var allocating: std.Io.Writer.Allocating = .init(allocator);
@@ -396,6 +434,16 @@ fn encodeSnapshot(
     try json.write(revision);
     try json.objectField("data");
     try json.beginObject();
+    // Enough for a shell to redraw the strip exactly as the WM projects it:
+    // a window's slot is width * (area.width + gap) px, the gap comes off
+    // its right edge, and view_offset is in the same screen-width units.
+    try json.objectField("layout");
+    try json.beginObject();
+    try json.objectField("area");
+    try json.write(area);
+    try json.objectField("gap");
+    try json.write(model.gap);
+    try json.endObject();
     try json.objectField("active_place");
     if (model.active_place) |id| try json.write(id) else try json.write(null);
 
@@ -413,6 +461,8 @@ fn encodeSnapshot(
         if (place.focused) |id| try json.write(id) else try json.write(null);
         try json.objectField("windows");
         try json.write(place.windows.items);
+        try json.objectField("view_offset");
+        try json.write(place.view);
         try json.objectField("active");
         try json.write(model.active_place == place.id);
         try json.endObject();
@@ -431,6 +481,8 @@ fn encodeSnapshot(
         if (window.app_id) |app_id| try json.write(app_id) else try json.write(null);
         try json.objectField("place");
         try json.write(window.place);
+        try json.objectField("width");
+        try json.write(window.width);
         try json.endObject();
     }
     try json.endArray();
@@ -444,14 +496,6 @@ fn encodeSnapshot(
                 try json.write("focus");
                 try json.objectField("window");
                 try json.write(window);
-            },
-            .compare => |pair| {
-                try json.objectField("kind");
-                try json.write("compare");
-                try json.objectField("left");
-                try json.write(pair.left);
-                try json.objectField("right");
-                try json.write(pair.right);
             },
         }
         try json.endObject();
@@ -517,9 +561,54 @@ test "snapshot exposes places windows and lens" {
     try model.apply(.{ .open_window = .{ .id = 7, .title = "terminal" } });
     try model.apply(.{ .enter_lens = .{ .focus = 7 } });
 
-    const snapshot = try encodeSnapshot(std.testing.allocator, &model, 3);
+    const snapshot = try encodeSnapshot(std.testing.allocator, &model, .{ .x = 0, .y = 30, .width = 1280, .height = 770 }, 3);
     defer std.testing.allocator.free(snapshot);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"revision\":3") != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"name\":\"main\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"kind\":\"focus\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"area\":{\"x\":0,\"y\":30,\"width\":1280,\"height\":770}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"width\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"view_offset\":0") != null);
+}
+
+test "parse width commands" {
+    const set = try parseCommand(
+        std.testing.allocator,
+        "{\"op\":\"dispatch\",\"action\":\"set_window_width\",\"window\":3,\"width\":0.5}",
+    );
+    try std.testing.expectEqual(@as(f32, 0.5), set.set_window_width.width);
+    const whole = try parseCommand(
+        std.testing.allocator,
+        "{\"op\":\"dispatch\",\"action\":\"set_window_width\",\"window\":3,\"width\":1}",
+    );
+    try std.testing.expectEqual(@as(f32, 1), whole.set_window_width.width);
+    const cycle = try parseCommand(
+        std.testing.allocator,
+        "{\"op\":\"dispatch\",\"action\":\"cycle_window_width\",\"window\":3,\"direction\":\"previous\",\"wrap\":false}",
+    );
+    try std.testing.expectEqual(core.Direction.previous, cycle.cycle_window_width.direction);
+    try std.testing.expect(!cycle.cycle_window_width.wrap);
+    const pair = try parseCommand(
+        std.testing.allocator,
+        "{\"op\":\"dispatch\",\"action\":\"pair_window\",\"window\":9}",
+    );
+    try std.testing.expectEqual(@as(core.WindowId, 9), pair.pair_window);
+    try std.testing.expectError(error.MissingWidth, parseCommand(
+        std.testing.allocator,
+        "{\"op\":\"dispatch\",\"action\":\"set_window_width\",\"window\":3}",
+    ));
+}
+
+test "snapshot writes fractional widths as plain JSON numbers" {
+    var model = core.Model.init(std.testing.allocator);
+    defer model.deinit();
+    try model.apply(.{ .create_place = "main" });
+    try model.apply(.{ .open_window = .{ .id = 1, .title = "a" } });
+    try model.apply(.{ .set_window_width = .{ .window = 1, .width = 2.0 / 3.0 } });
+    const snapshot = try encodeSnapshot(std.testing.allocator, &model, .{ .x = 0, .y = 0, .width = 100, .height = 100 }, 1);
+    defer std.testing.allocator.free(snapshot);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
+    defer parsed.deinit();
+    const window = parsed.value.object.get("data").?.object.get("windows").?.array.items[0];
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0), window.object.get("width").?.float, 0.0001);
 }

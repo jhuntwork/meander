@@ -56,6 +56,11 @@ pub const RenderOp = union(enum) {
     show: WindowHandle,
     hide: WindowHandle,
     raise: WindowHandle,
+    /// Turn the focus border on or off. wm.zig supplies width and colour.
+    border: struct {
+        handle: WindowHandle,
+        enabled: bool,
+    },
 };
 
 /// Protocol-independent bridge between River's transaction phases and the
@@ -220,8 +225,8 @@ pub const Adapter = struct {
                             .height = placement.rect.height,
                         },
                     });
-                    // Every placed window fills its region in the carousel, so
-                    // it is tiled on all four edges.
+                    // Every placed window fills its slot in the strip, so it
+                    // is tiled on all four edges.
                     try ops.append(allocator, .{
                         .set_tiled = .{
                             .handle = window.handle,
@@ -292,6 +297,7 @@ pub const Adapter = struct {
                     },
                 });
                 try ops.append(allocator, .{ .show = window.handle });
+                try ops.append(allocator, .{ .border = .{ .handle = window.handle, .enabled = item.bordered } });
                 if (item.focused) try ops.append(allocator, .{ .raise = window.handle });
             } else {
                 try ops.append(allocator, .{ .hide = window.handle });
@@ -383,11 +389,12 @@ test "manage mutates model while render only emits scene operations" {
     var render_ops = try adapter.render(std.testing.allocator);
     defer render_ops.deinit(std.testing.allocator);
     try std.testing.expectEqual(journal_len, model.journal.items.len);
-    // Focused window: position + show + raise (3). Unfocused window: hide (1).
-    try std.testing.expectEqual(@as(usize, 4), render_ops.items.len);
+    // Focused window: position + show + border + raise (4). Unfocused
+    // window: hide (1).
+    try std.testing.expectEqual(@as(usize, 5), render_ops.items.len);
 }
 
-test "compare lens hides non-participating windows without changing membership" {
+test "strip shows resized neighbours and hides the rest without changing membership" {
     var model = core.Model.init(std.testing.allocator);
     defer model.deinit();
     try model.apply(.{ .create_place = "main" });
@@ -401,20 +408,27 @@ test "compare lens hides non-participating windows without changing membership" 
     var initial_manage = try adapter.manage(std.testing.allocator);
     initial_manage.deinit(std.testing.allocator);
 
-    try adapter.queue(.{ .enter_lens = .{ .compare = .{ .left = 1, .right = 2 } } });
-    var lens_manage = try adapter.manage(std.testing.allocator);
-    lens_manage.deinit(std.testing.allocator);
+    try adapter.queue(.{ .focus_window = 1 });
+    try adapter.queue(.{ .pair_window = 1 });
+    var pair_manage = try adapter.manage(std.testing.allocator);
+    pair_manage.deinit(std.testing.allocator);
     var render_ops = try adapter.render(std.testing.allocator);
     defer render_ops.deinit(std.testing.allocator);
 
+    var shown: usize = 0;
     var hidden_terminal = false;
+    var bordered_editor = false;
     for (render_ops.items) |op| {
         switch (op) {
+            .show => shown += 1,
             .hide => |handle| hidden_terminal = hidden_terminal or handle == 102,
+            .border => |b| bordered_editor = bordered_editor or (b.handle == 100 and b.enabled),
             else => {},
         }
     }
+    try std.testing.expectEqual(@as(usize, 2), shown);
     try std.testing.expect(hidden_terminal);
+    try std.testing.expect(bordered_editor);
     try std.testing.expectEqual(@as(usize, 3), model.activePlace().?.windows.items.len);
 }
 
